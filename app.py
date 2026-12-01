@@ -2,23 +2,32 @@ from io import BytesIO
 import xml.etree.ElementTree as ET
 import zipfile
 import pandas as pd
+import openpyxl
+from openpyxl.chart import BarChart, Reference
+from openpyxl.styles import Alignment, Font, PatternFill
 import streamlit as st
 
-st.set_page_config(page_title="E-Defter Gider Ayirici", layout="wide")
-st.title("E-Defter Gider Kalemlerini Ayirma ve Tasnif Araci")
+st.set_page_config(page_title="E-Defter Gider Ayirici & Excel Dashboard", layout="wide")
+st.title("E-Defter Gider Kalemlerini Ayirma ve Excel Dashboard")
 
-GIDER_KATEGORILERI = [
-    "Uretim / Hizmet Maliyeti",
-    "Pazarlama ve Satis",
-    "Yonetim ve Genel",
-    "Finansman Giderleri",
-    "Diger Giderler",
-]
-
-SATIS_VE_KAPANIŞ_HESAPLARI = {
+SATIS_VE_KAPANIS_HESAPLARI = {
     "600", "601", "602", "640", "642", "644", "645", "646", "647", "649",
     "671", "679", "690", "691", "692",
 }
+
+ALT_KALEM_KURALLARI = [
+    ("Kargo & Lojistik", ("kargo", "nakliye", "navlun", "sevkiyat", "kurye", "lojistik")),
+    ("Kira Giderleri", ("kira", "isyeri kirasi", "ofis kirasi", "depo kirasi")),
+    ("Personel & SGK", ("maas", "ucret", "sgk", "ssk", "ikramiye", "yemek", "yol", "kidem", "ihbar")),
+    ("Enerji & Haberlesme", ("elektrik", "su", "dogalgaz", "dogal gaz", "telefon", "internet", "gsm", "fatura")),
+    ("Danismanlik & Mali Musavirlik", ("danisman", "musavir", "ymm", "smmm", "avukat", "hukuk", "denetim", "noter")),
+    ("Reklam & Pazarlama", ("reklam", "pazarlama", "sponsor", "ilan", "tanitim", "fuar", "sosyal medya")),
+    ("Sigorta Giderleri", ("sigorta", "kasko", "trafik", "dask", "police")),
+    ("Bakim, Onarim & Yazilim", ("bakim", "onarim", "tamir", "lisans", "yazilim", "bulut", "server", "yedek parca")),
+    ("Banka & Finansman", ("banka", "komisyon", "havale", "eft", "pos", "faiz", "kredi")),
+]
+
+ALT_KALEM_SECENEKLERI = [k for k, _ in ALT_KALEM_KURALLARI] + ["Diger Giderler"]
 
 
 def _yerel_ad(tag: str) -> str:
@@ -35,15 +44,13 @@ def _parse_float(val: str) -> float:
         return 0.0
 
 
-def _varsayilan_kategori(ana_hesap: str) -> str:
-    if ana_hesap.startswith(("71", "72", "73", "74", "620", "621", "622", "623")):
-        return "Uretim / Hizmet Maliyeti"
-    if ana_hesap.startswith(("76", "631")):
-        return "Pazarlama ve Satis"
-    if ana_hesap.startswith(("77", "632")):
-        return "Yonetim ve Genel"
-    if ana_hesap.startswith(("75", "78", "660", "661")):
-        return "Finansman Giderleri"
+def _alt_kalem_bul(aciklama: str, hesap_adi: str) -> str:
+    metin = f"{aciklama or ''} {hesap_adi or ''}".lower()
+    tr_map = str.maketrans("çğıöşü", "cgiosu")
+    metin_norm = metin.translate(tr_map)
+    for kalem_adi, anahtarlar in ALT_KALEM_KURALLARI:
+        if any(k in metin_norm for k in anahtarlar):
+            return kalem_adi
     return "Diger Giderler"
 
 
@@ -122,7 +129,7 @@ def _xml_satirlarini_al(xml_bytes: bytes, dosya_adi: str) -> list[dict]:
     return satirlar
 
 
-@st.cache_data(show_spinner="E-Defter gider kalemleri ayiklaniyor...")
+@st.cache_data(show_spinner="E-Defter gider satirlari okunuyor...")
 def e_defter_oku(dosya_listesi: tuple[tuple[str, bytes], ...]) -> pd.DataFrame:
     tum_satirlar = []
     for ad, icerik in dosya_listesi:
@@ -143,10 +150,13 @@ def e_defter_oku(dosya_listesi: tuple[tuple[str, bytes], ...]) -> pd.DataFrame:
 
     df = pd.DataFrame(tum_satirlar)
     df["Net Gider"] = df["Borc"] - df["Alacak"]
+    df["Donem_DT"] = pd.to_datetime(df["Tarih"], errors="coerce")
+    df["Donem"] = df["Donem_DT"].dt.to_period("M").astype(str)
+    df.loc[df["Donem_DT"].isna(), "Donem"] = "Belirsiz"
     return df
 
 
-def gider_kalemlerini_ayir(df: pd.DataFrame, sadece_7xx: bool = False) -> pd.DataFrame:
+def giderleri_ayir_ve_sinifla(df: pd.DataFrame, sadece_7xx: bool = False) -> pd.DataFrame:
     if df.empty:
         return pd.DataFrame()
 
@@ -155,24 +165,128 @@ def gider_kalemlerini_ayir(df: pd.DataFrame, sadece_7xx: bool = False) -> pd.Dat
     else:
         kosul = (
             df["Ana Hesap"].str.startswith(("6", "7"), na=False)
-            & (~df["Ana Hesap"].isin(SATIS_VE_KAPANIŞ_HESAPLARI))
+            & (~df["Ana Hesap"].isin(SATIS_VE_KAPANIS_HESAPLARI))
         )
 
     gider_df = df[kosul].copy()
     if gider_df.empty:
         return pd.DataFrame()
 
-    gider_df["Kategori"] = gider_df["Ana Hesap"].apply(_varsayilan_kategori)
+    gider_df["Alt Gider Kalemi"] = gider_df.apply(
+        lambda r: _alt_kalem_bul(r["Aciklama"], r["Hesap Adi"]), axis=1
+    )
     return gider_df.reset_index(drop=True)
 
 
-def excel_olustur(kategori_ozet: pd.DataFrame, hesap_ozet: pd.DataFrame, satir_df: pd.DataFrame) -> bytes:
-    cikti = BytesIO()
-    with pd.ExcelWriter(cikti, engine="openpyxl") as writer:
-        kategori_ozet.to_excel(writer, sheet_name="Kategori_Ozeti", index=False)
-        hesap_ozet.to_excel(writer, sheet_name="Hesap_Bazli_Giderler", index=False)
-        satir_df.to_excel(writer, sheet_name="Gider_Yevmiye_Satirlari", index=False)
-    return cikti.getvalue()
+def _tablo_yaz(ws, start_row: int, baslik: str, df_tablo: pd.DataFrame):
+    ws.cell(row=start_row, column=1, value=baslik).font = Font(bold=True, size=12, color="1F4E78")
+    hdr_row = start_row + 1
+    header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+    header_font = Font(bold=True, color="FFFFFF")
+
+    for col_idx, col_name in enumerate(df_tablo.columns, start=1):
+        cell = ws.cell(row=hdr_row, column=col_idx, value=col_name)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center" if col_idx == 1 else "right", vertical="center")
+
+    for r_offset, row_vals in enumerate(df_tablo.itertuples(index=False), start=1):
+        cur_r = hdr_row + r_offset
+        for c_idx, val in enumerate(row_vals, start=1):
+            cell = ws.cell(row=cur_r, column=c_idx, value=val)
+            if isinstance(val, (int, float)):
+                cell.number_format = "#,##0.00"
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            else:
+                cell.alignment = Alignment(horizontal="left", vertical="center")
+
+    return hdr_row, hdr_row + len(df_tablo)
+
+
+def excel_dashboard_olustur(
+    alt_kalem_ozet: pd.DataFrame,
+    ana_hesap_ozet: pd.DataFrame,
+    donem_ozet: pd.DataFrame,
+    satir_df: pd.DataFrame,
+) -> bytes:
+    wb = openpyxl.Workbook()
+
+    # 1. Sayfa: Dashboard
+    ws_dash = wb.active
+    ws_dash.title = "Dashboard"
+    ws_dash.views.sheetView[0].showGridLines = True
+
+    ws_dash["A1"] = "E-DEFTER GIDER ANALIZ DASHBOARDI"
+    ws_dash["A1"].font = Font(bold=True, size=15, color="1F4E78")
+
+    top_borc = float(satir_df["Borc"].sum())
+    top_alacak = float(satir_df["Alacak"].sum())
+    net_gider = float(satir_df["Net Gider"].sum())
+    satir_sayisi = int(len(satir_df))
+
+    kpi_kartlar = [
+        ("A3", "B3", "A4", "B4", "Gider Borc Toplami", top_borc),
+        ("C3", "D3", "C4", "D4", "Gider Alacak (Iptal/Virman)", top_alacak),
+        ("E3", "F3", "E4", "F4", "Net Gider Toplami", net_gider),
+        ("G3", "H3", "G4", "H4", "Ayrilan Gider Satiri", satir_sayisi),
+    ]
+    kart_fill = PatternFill(start_color="EDF2F8", end_color="EDF2F8", fill_type="solid")
+    for l_cell, _, v_cell, _, etiket, deger in kpi_kartlar:
+        ws_dash[l_cell] = etiket
+        ws_dash[l_cell].font = Font(bold=True, size=10, color="333333")
+        ws_dash[l_cell].fill = kart_fill
+        ws_dash[v_cell] = deger
+        ws_dash[v_cell].font = Font(bold=True, size=13, color="1F4E78")
+        ws_dash[v_cell].fill = kart_fill
+        ws_dash[v_cell].number_format = "#,##0" if isinstance(deger, int) else "#,##0.00"
+
+    r_start1, r_end1 = _tablo_yaz(ws_dash, 6, "Alt Gider Kalemi Ozeti (Kargo, Kira vb.)", alt_kalem_ozet)
+    r_start2, r_end2 = _tablo_yaz(ws_dash, r_end1 + 2, "Ana Hesap Bazli Gider Ozeti", ana_hesap_ozet)
+    r_start3, r_end3 = _tablo_yaz(ws_dash, r_end2 + 2, "Donem Bazli Gider Trendi", donem_ozet)
+
+    if r_end1 > r_start1:
+        chart1 = BarChart()
+        chart1.type = "col"
+        chart1.title = "Alt Gider Kalemleri (Net Gider)"
+        chart1.y_axis.title = "TL"
+        chart1.x_axis.title = "Kalem"
+        data_ref = Reference(ws_dash, min_col=4, min_row=r_start1, max_row=r_end1)
+        cats_ref = Reference(ws_dash, min_col=1, min_row=r_start1 + 1, max_row=r_end1)
+        chart1.add_data(data_ref, titles_from_data=True)
+        chart1.set_categories(cats_ref)
+        chart1.legend = None
+        chart1.width = 18
+        chart1.height = 10
+        ws_dash.add_chart(chart1, "J6")
+
+    # 2. Sayfa: Ayrilmis Gider Satirlari
+    ws_detay = wb.create_sheet("Gider_Satirlari")
+    temiz_detay = satir_df.drop(columns=["Donem_DT"], errors="ignore")
+    for col_idx, col_name in enumerate(temiz_detay.columns, start=1):
+        c = ws_detay.cell(row=1, column=col_idx, value=col_name)
+        c.font = Font(bold=True, color="FFFFFF")
+        c.fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+
+    for r_idx, row_vals in enumerate(temiz_detay.itertuples(index=False), start=2):
+        for c_idx, val in enumerate(row_vals, start=1):
+            cell = ws_detay.cell(row=r_idx, column=c_idx, value=val)
+            if isinstance(val, (int, float)):
+                cell.number_format = "#,##0.00"
+
+    # Otomatik sutun genisligi
+    for ws in (ws_dash, ws_detay):
+        for col in ws.columns:
+            col_letter = openpyxl.utils.get_column_letter(col[0].column)
+            max_len = 0
+            for cell in col:
+                val_str = str(cell.value or "")
+                if not val_str.startswith("="):
+                    max_len = max(max_len, len(val_str))
+            ws.column_dimensions[col_letter].width = min(max(max_len + 4, 14), 45)
+
+    out = BytesIO()
+    wb.save(out)
+    return out.getvalue()
 
 
 yuklenen_dosyalar = st.file_uploader(
@@ -181,74 +295,77 @@ yuklenen_dosyalar = st.file_uploader(
     accept_multiple_files=True,
 )
 
-sadece_7xx = st.checkbox("Yalnizca 700-790 maliyet/gider hesaplarini ayir (6xx gider kalemlerini haric tut)", value=False)
+sadece_7xx = st.checkbox("Yalnizca 700-790 maliyet/gider hesaplarini ayir", value=False)
 
 if yuklenen_dosyalar:
     dosya_tuple = tuple((f.name, f.getvalue()) for f in yuklenen_dosyalar)
     df_tum = e_defter_oku(dosya_tuple)
-    df_gider = gider_kalemlerini_ayir(df_tum, sadece_7xx=sadece_7xx)
+    df_gider = giderleri_ayir_ve_sinifla(df_tum, sadece_7xx=sadece_7xx)
 
     if df_gider.empty:
         st.warning("Yuklenen e-Defter dosyalarinda gider kalemi bulunamadi.")
     else:
-        toplam_borc = df_gider["Borc"].sum()
-        toplam_alacak = df_gider["Alacak"].sum()
-        net_gider = toplam_borc - toplam_alacak
-
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("Ayrilan Gider Satiri", f"{len(df_gider):,}")
-        m2.metric("Gider Borc Toplami", f"{toplam_borc:,.2f} TL")
-        m3.metric("Gider Alacak (Iptal/Virman)", f"{toplam_alacak:,.2f} TL")
-        m4.metric("Net Gider Toplami", f"{net_gider:,.2f} TL")
+        m2.metric("Gider Borc Toplami", f"{df_gider['Borc'].sum():,.2f} TL")
+        m3.metric("Gider Alacak Toplami", f"{df_gider['Alacak'].sum():,.2f} TL")
+        m4.metric("Net Gider Toplami", f"{df_gider['Net Gider'].sum():,.2f} TL")
 
-        st.markdown("### 1. Hesap Bazli Gider Kalemleri ve Kategori Duzenleme")
-        hesap_grp = (
-            df_gider.groupby(["Hesap Kodu", "Hesap Adi", "Kategori"], dropna=False, as_index=False)[
-                ["Borc", "Alacak", "Net Gider"]
-            ]
-            .sum()
-            .sort_values("Hesap Kodu")
-            .reset_index(drop=True)
-        )
-
-        duzenlenen_hesaplar = st.data_editor(
-            hesap_grp,
+        st.markdown("### 1. Gider Satirlari ve Aciklama Bazli Alt Kalem Duzenleme")
+        satir_editor = st.data_editor(
+            df_gider[[
+                "Tarih", "Yevmiye No", "Hesap Kodu", "Hesap Adi",
+                "Aciklama", "Alt Gider Kalemi", "Borc", "Alacak", "Net Gider", "Donem", "Dosya"
+            ]],
             use_container_width=True,
             hide_index=True,
             column_config={
-                "Kategori": st.column_config.SelectboxColumn(
-                    "Kategori",
-                    options=GIDER_KATEGORILERI,
+                "Alt Gider Kalemi": st.column_config.SelectboxColumn(
+                    "Alt Gider Kalemi",
+                    options=ALT_KALEM_SECENEKLERI,
                     required=True,
                 ),
                 "Borc": st.column_config.NumberColumn("Borc (TL)", format="%.2f"),
                 "Alacak": st.column_config.NumberColumn("Alacak (TL)", format="%.2f"),
                 "Net Gider": st.column_config.NumberColumn("Net Gider (TL)", format="%.2f"),
             },
-            key="gider_kategori_editor",
+            key="gider_satir_editor",
         )
 
-        kategori_ozet = (
-            duzenlenen_hesaplar.groupby("Kategori", as_index=False)[["Borc", "Alacak", "Net Gider"]]
+        alt_kalem_ozet = (
+            satir_editor.groupby("Alt Gider Kalemi", as_index=False)[["Borc", "Alacak", "Net Gider"]]
             .sum()
             .sort_values("Net Gider", ascending=False)
+            .reset_index(drop=True)
         )
 
-        st.markdown("### 2. Kategori Bazli Gider Ozeti")
-        st.dataframe(kategori_ozet, use_container_width=True, hide_index=True)
-
-        st.markdown("### 3. Ayrilmis Gider Yevmiye Satirlari")
-        st.dataframe(
-            df_gider[["Tarih", "Yevmiye No", "Hesap Kodu", "Hesap Adi", "Borc", "Alacak", "Net Gider", "Aciklama", "Dosya"]],
-            use_container_width=True,
-            hide_index=True,
+        ana_hesap_ozet = (
+            satir_editor.groupby("Hesap Kodu", as_index=False)[["Borc", "Alacak", "Net Gider"]]
+            .sum()
+            .sort_values("Net Gider", ascending=False)
+            .reset_index(drop=True)
         )
+
+        donem_ozet = (
+            satir_editor.groupby("Donem", as_index=False)[["Borc", "Alacak", "Net Gider"]]
+            .sum()
+            .sort_values("Donem")
+            .reset_index(drop=True)
+        )
+
+        c_sol, c_sag = st.columns(2)
+        with c_sol:
+            st.markdown("### 2. Alt Gider Kalemi Ozeti (Kargo, Kira vb.)")
+            st.dataframe(alt_kalem_ozet, use_container_width=True, hide_index=True)
+        with c_sag:
+            st.markdown("### 3. Hesap Kodu Bazli Gider Ozeti")
+            st.dataframe(ana_hesap_ozet, use_container_width=True, hide_index=True)
 
         st.download_button(
-            label="Ayrilmis Gider Kalemlerini Excel (.xlsx) Indir",
-            data=excel_olustur(kategori_ozet, duzenlenen_hesaplar, df_gider),
-            file_name="edefter_gider_kalemleri.xlsx",
+            label="Dashboard ve Ayrilmis Giderleri Excel (.xlsx) Indir",
+            data=excel_dashboard_olustur(alt_kalem_ozet, ana_hesap_ozet, donem_ozet, satir_editor),
+            file_name="edefter_gider_dashboard.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
 else:
-    st.info("Gider kalemlerini ayirmak icin bir veya birden fazla e-Defter `.xml` ya da `.zip` dosyasi yukle.")
+    st.info("Gider satirlari icindeki kargo, kira, personel vb. kalemleri ayirmak icin e-Defter `.xml` veya `.zip` yukle.")
