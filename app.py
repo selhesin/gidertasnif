@@ -27,6 +27,11 @@ VARSAYILAN_KALEM_KURALLARI = [
     ("Banka & Finansman", ["banka", "komisyon", "havale", "eft", "pos", "faiz", "kredi", "kur farki"]),
 ]
 
+BEKLENEN_SUTUNLAR = [
+    "Dosya", "Tarih", "Yevmiye No", "Hesap Kodu", "Ana Hesap",
+    "Hesap Adi", "Borc", "Alacak", "Aciklama", "Yevmiye_Baglam",
+]
+
 
 def _yerel_ad(tag: str) -> str:
     return tag.split("}")[-1].lower() if "}" in tag else tag.lower()
@@ -193,21 +198,36 @@ def e_defter_yukle(dosyalar: tuple[tuple[str, bytes], ...]) -> pd.DataFrame:
             tum.extend(_xml_ayristir(icerik, ad))
 
     if not tum:
-        return pd.DataFrame()
+        return pd.DataFrame(columns=BEKLENEN_SUTUNLAR + ["Donem_DT", "Donem"])
 
     df = pd.DataFrame(tum)
+    for col in BEKLENEN_SUTUNLAR:
+        if col not in df.columns:
+            df[col] = "" if col not in ("Borc", "Alacak") else 0.0
+
+    df["Ana Hesap"] = df["Ana Hesap"].fillna("").astype(str)
+    df["Hesap Kodu"] = df["Hesap Kodu"].fillna("").astype(str)
+    df["Yevmiye_Baglam"] = df["Yevmiye_Baglam"].fillna("").astype(str)
+    df["Borc"] = pd.to_numeric(df["Borc"], errors="coerce").fillna(0.0)
+    df["Alacak"] = pd.to_numeric(df["Alacak"], errors="coerce").fillna(0.0)
+
     df["Donem_DT"] = pd.to_datetime(df["Tarih"], errors="coerce")
     df["Donem"] = df["Donem_DT"].dt.to_period("M").astype(str)
     df.loc[df["Donem_DT"].isna(), "Donem"] = "Belirsiz"
     return df
 
 
-def _kapanis_mi(hesap_kodu: str, baglam: str) -> bool:
-    ana = (hesap_kodu or "").strip().split(".")[0].split("-")[0][:3]
-    if ana in {"690", "691", "692"}:
-        return True
-    m = _tr_norm(baglam)
-    return any(k in m for k in ("kapanis", "yansitma", "donem sonu", "gelir tablosu"))
+def _kapanis_mi_vektor(df: pd.DataFrame) -> pd.Series:
+    ana = df["Ana Hesap"].str.strip().str.split(".").str[0].str.split("-").str[0].str[:3]
+    kod_kapanis = ana.isin({"690", "691", "692"})
+    metin_norm = df["Yevmiye_Baglam"].fillna("").str.lower().str.translate(str.maketrans("çğıöşü", "cgiosu"))
+    metin_kapanis = (
+        metin_norm.str.contains("kapanis", na=False)
+        | metin_norm.str.contains("yansitma", na=False)
+        | metin_norm.str.contains("donem sonu", na=False)
+        | metin_norm.str.contains("gelir tablosu", na=False)
+    )
+    return kod_kapanis | metin_kapanis
 
 
 def _alt_kalem_sinifla(hesap_kodu: str, baglam: str, kurallar: list[tuple[str, list[str]]]) -> str:
@@ -346,7 +366,7 @@ if yuklenen:
     dosya_tuple = tuple((f.name, f.getvalue()) for f in yuklenen)
     df_tum = e_defter_yukle(dosya_tuple)
 
-    if df_tum.empty:
+    if df_tum.empty or df_tum["Hesap Kodu"].eq("").all() and df_tum["Borc"].eq(0).all() and df_tum["Alacak"].eq(0).all():
         st.error("Yuklenen dosyalardan yevmiye satiri okunamadi.")
     else:
         if sadece_7xx:
@@ -358,16 +378,16 @@ if yuklenen:
             )
 
         g_df = df_tum[kosul].copy()
-        if kapanislari_haric:
-            g_df = g_df[~g_df.apply(lambda r: _kapanis_mi(r["Hesap Kodu"], r["Yevmiye_Baglam"]), axis=1)]
+        if kapanislari_haric and not g_df.empty:
+            g_df = g_df[~_kapanis_mi_vektor(g_df)].copy()
 
         if g_df.empty:
             st.warning("Secili filtrelere uygun gider kaydi bulunamadi.")
         else:
-            g_df["Alt Gider Kalemi"] = g_df.apply(
-                lambda r: _alt_kalem_sinifla(r["Hesap Kodu"], r["Yevmiye_Baglam"], st.session_state.ozel_kurallar),
-                axis=1,
-            )
+            g_df["Alt Gider Kalemi"] = [
+                _alt_kalem_sinifla(kod, baglam, st.session_state.ozel_kurallar)
+                for kod, baglam in zip(g_df["Hesap Kodu"], g_df["Yevmiye_Baglam"])
+            ]
             g_df["Net_Bakiye"] = g_df["Borc"] - g_df["Alacak"]
 
             donemler = sorted(g_df["Donem"].unique().tolist())
