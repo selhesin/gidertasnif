@@ -1,6 +1,4 @@
-from collections import Counter
 from io import BytesIO
-import re
 import xml.etree.ElementTree as ET
 import zipfile
 import pandas as pd
@@ -9,19 +7,12 @@ from openpyxl.chart import BarChart, Reference
 from openpyxl.styles import Alignment, Font, PatternFill
 import streamlit as st
 
-st.set_page_config(page_title="Aciklamaya Gore Kalem Ayirici", layout="wide")
-st.title("E-Defter Aciklamalarina Gore Dinamik Kalem Ayirma ve Excel Dashboard")
+st.set_page_config(page_title="Tam Aciklama Gider Analizi", layout="wide")
+st.title("E-Defter Tam Aciklamalara Gore Gider Analizi ve Excel Dashboard")
 
 SATIS_VE_KAPANIS_HESAPLARI = {
     "600", "601", "602", "640", "642", "644", "645", "646", "647", "649",
     "671", "679", "690", "691", "692",
-}
-
-DURAK_KELIMELER = {
-    "ve", "ile", "icin", "bir", "bu", "da", "de", "ta", "te", "den", "dan",
-    "ten", "tan", "no", "tarihli", "sayili", "fatura", "faturasi", "odemesi",
-    "gideri", "giderleri", "bedeli", "tutari", "hizmeti", "alimi", "islemi",
-    "yevmiye", "fis", "tl", "try", "usd", "eur",
 }
 
 BEKLENEN_SUTUNLAR = [
@@ -205,76 +196,29 @@ def e_defter_yukle(dosyalar: tuple[tuple[str, bytes], ...]) -> pd.DataFrame:
     return df
 
 
-def _temiz_kelimeler(aciklama: str) -> list[str]:
-    norm = _tr_norm(aciklama)
-    kelimeler = re.findall(r"[a-z]{3,}", norm)
-    return [k for k in kelimeler if k not in DURAK_KELIMELER]
-
-
-def aciklamalardan_kalem_uret(df: pd.DataFrame, mod: str = "Ortak Kelime Gruplama") -> pd.Series:
-    if df.empty:
-        return pd.Series(dtype=str)
-
-    if mod == "Birebir Aciklama":
-        return df["Aciklama"].apply(lambda x: x.strip() if str(x).strip() else "Aciklama Yazilmamis")
-
-    # Ortak gecen anlamli kelimelere gore dinamik kalem etiketleri olustur
-    kelime_sayaci = Counter()
-    satir_kelimeleri = []
-    for acik in df["Aciklama"]:
-        ks = _temiz_kelimeler(acik)
-        satir_kelimeleri.append(ks)
-        for k in set(ks):
-            kelime_sayaci[k] += 1
-
-    # En cok tekrar eden kelimeleri kalem basligi olarak sec (en az 2 satirda gecenler)
-    anahtar_kelimeler = [k for k, cnt in kelime_sayaci.most_common(25) if cnt >= 2]
-
-    kalemler = []
-    for acik, ks in zip(df["Aciklama"], satir_kelimeleri):
-        if not str(acik).strip():
-            kalemler.append("Aciklama Yazilmamis")
-            continue
-        eslesen = None
-        for ak in anahtar_kelimeler:
-            if ak in ks:
-                eslesen = ak.upper()
-                break
-        if eslesen:
-            kalemler.append(eslesen)
-        else:
-            # Tekil/ozel aciklamayi ilk anlamli kelime veya kisaltilmis aciklama olarak ver
-            if ks:
-                kalemler.append(ks[0].upper())
-            else:
-                kalemler.append(str(acik).strip()[:35])
-
-    return pd.Series(kalemler, index=df.index)
-
-
-def excel_dashboard_uret(kalem_ozet: pd.DataFrame, satir_df: pd.DataFrame) -> bytes:
+def excel_dashboard_uret(aciklama_ozet: pd.DataFrame, satir_df: pd.DataFrame) -> bytes:
     wb = openpyxl.Workbook()
     ws = wb.active
-    ws.title = "Aciklama_Kalem_Dashboard"
+    ws.title = "Tam_Aciklama_Dashboard"
     ws.views.sheetView[0].showGridLines = True
 
-    ws["A1"] = "ACIKLAMALARA GORE AYRILMIS GIDER KALEMLERI DASHBOARDI"
+    ws["A1"] = "E-DEFTER TAM ACIKLAMALARA GORE GIDER DASHBOARDI"
     ws["A1"].font = Font(bold=True, size=14, color="1F4E78")
 
     hdr_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
     hdr_font = Font(bold=True, color="FFFFFF")
 
-    ws["A3"] = "Aciklama Kalem Bakiyeleri (Ondalikli)"
+    ws["A3"] = "Tam Aciklama Kalem Bakiyeleri (Ondalikli)"
     ws["A3"].font = Font(bold=True, size=11, color="1F4E78")
 
     start_r = 4
-    for c_i, col_name in enumerate(kalem_ozet.columns, start=1):
+    for c_i, col_name in enumerate(aciklama_ozet.columns, start=1):
         cell = ws.cell(row=start_r, column=c_i, value=col_name)
         cell.fill = hdr_fill
         cell.font = hdr_font
         cell.alignment = Alignment(horizontal="left" if c_i == 1 else "right")
 
-    for r_i, row in enumerate(kalem_ozet.itertuples(index=False), start=start_r + 1):
+    for r_i, row in enumerate(aciklama_ozet.itertuples(index=False), start=start_r + 1):
         for c_i, val in enumerate(row, start=1):
             cell = ws.cell(row=r_i, column=c_i, value=val)
             if isinstance(val, (int, float)):
@@ -283,11 +227,11 @@ def excel_dashboard_uret(kalem_ozet: pd.DataFrame, satir_df: pd.DataFrame) -> by
             else:
                 cell.alignment = Alignment(horizontal="left")
 
-    end_r = start_r + len(kalem_ozet)
+    end_r = start_r + len(aciklama_ozet)
     if end_r > start_r:
         chart = BarChart()
         chart.type = "col"
-        chart.title = "Aciklama Kalemleri (Borc)"
+        chart.title = "Tam Aciklama Kalemleri (Borc)"
         chart.y_axis.title = "TL"
         chart.y_axis.number_format = "#,##0.00"
         data_ref = Reference(ws, min_col=2, min_row=start_r, max_row=end_r)
@@ -316,7 +260,7 @@ def excel_dashboard_uret(kalem_ozet: pd.DataFrame, satir_df: pd.DataFrame) -> by
         for col in sheet.columns:
             col_let = openpyxl.utils.get_column_letter(col[0].column)
             m_len = max((len(str(c.value or "")) for c in col), default=12)
-            sheet.column_dimensions[col_let].width = min(max(m_len + 4, 14), 45)
+            sheet.column_dimensions[col_let].width = min(max(m_len + 4, 14), 60)
 
     buf = BytesIO()
     wb.save(buf)
@@ -345,23 +289,18 @@ if yuklenen:
         if g_df.empty:
             st.warning("Gider hesap kaydi bulunamadi.")
         else:
-            c1, c2, c3 = st.columns(3)
+            c1, c2 = st.columns(2)
             with c1:
                 hesap_secimi = st.multiselect(
-                    "Hesap Kodu Sec (Ornek: 770)",
+                    "Hesap Kodu Filtresi (Ornek: 770)",
                     options=sorted(g_df["Hesap Kodu"].unique().tolist()),
                     default=[],
                 )
             with c2:
                 donem_secimi = st.multiselect(
-                    "Donem Sec",
+                    "Donem Filtresi",
                     options=sorted(g_df["Donem"].unique().tolist()),
                     default=[],
-                )
-            with c3:
-                ayirma_modu = st.selectbox(
-                    "Aciklama Ayirma Yontemi",
-                    ["Ortak Kelime Gruplama", "Birebir Aciklama"],
                 )
 
             aktif = g_df.copy()
@@ -370,28 +309,30 @@ if yuklenen:
             if donem_secimi:
                 aktif = aktif[aktif["Donem"].isin(donem_secimi)].copy()
 
-            aktif["Aciklama Kalemi"] = aciklamalardan_kalem_uret(aktif, mod=ayirma_modu)
+            aktif["Tam Aciklama"] = aktif["Aciklama"].apply(
+                lambda x: x.strip() if str(x).strip() else "Aciklama Yazilmamis"
+            )
             aktif["Net_Bakiye"] = aktif["Borc"] - aktif["Alacak"]
 
-            kalem_ozet = (
-                aktif.groupby("Aciklama Kalemi", as_index=False)[["Borc", "Alacak", "Net_Bakiye"]]
+            aciklama_ozet = (
+                aktif.groupby("Tam Aciklama", as_index=False)[["Borc", "Alacak", "Net_Bakiye"]]
                 .sum()
                 .sort_values("Borc", ascending=False)
                 .reset_index(drop=True)
             )
-            top_borc = float(kalem_ozet["Borc"].sum())
-            kalem_ozet["Borc Payi (%)"] = kalem_ozet["Borc"].apply(
+            top_borc = float(aciklama_ozet["Borc"].sum())
+            aciklama_ozet["Borc Payi (%)"] = aciklama_ozet["Borc"].apply(
                 lambda x: round((x / top_borc * 100.0) if top_borc > 0 else 0.0, 2)
             )
 
-            st.markdown("### 1. Aciklamalara Gore Ayrilmis Kalem Bakiyeleri")
+            st.markdown("### 1. Tam Aciklamalara Gore Gider Ozeti (Ondalikli)")
             m1, m2, m3 = st.columns(3)
             m1.metric("Toplam Borc", f"{top_borc:,.2f} TL")
             m2.metric("Toplam Alacak", f"{aktif['Alacak'].sum():,.2f} TL")
             m3.metric("Net Bakiye", f"{aktif['Net_Bakiye'].sum():,.2f} TL")
 
             st.dataframe(
-                kalem_ozet,
+                aciklama_ozet,
                 use_container_width=True,
                 hide_index=True,
                 column_config={
@@ -402,9 +343,9 @@ if yuklenen:
                 },
             )
 
-            st.markdown("### 2. Aciklama Satirlari ve Kalem Eslestirmesi")
+            st.markdown("### 2. Gider Satirlari (Tam Aciklama)")
             st.dataframe(
-                aktif[["Tarih", "Yevmiye No", "Hesap Kodu", "Aciklama", "Aciklama Kalemi", "Borc", "Alacak", "Net_Bakiye"]],
+                aktif[["Tarih", "Yevmiye No", "Hesap Kodu", "Tam Aciklama", "Borc", "Alacak", "Net_Bakiye"]],
                 use_container_width=True,
                 hide_index=True,
                 column_config={
@@ -415,10 +356,10 @@ if yuklenen:
             )
 
             st.download_button(
-                label="Aciklama Kalem Dashboard Excel (.xlsx) Indir",
-                data=excel_dashboard_uret(kalem_ozet, aktif),
-                file_name="aciklama_kalem_dashboard.xlsx",
+                label="Tam Aciklama Dashboard Excel (.xlsx) Indir",
+                data=excel_dashboard_uret(aciklama_ozet, aktif),
+                file_name="tam_aciklama_gider_dashboard.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
 else:
-    st.info("Aciklamalardaki metinlere gore kalem ayirmak icin e-Defter `.xml` veya `.zip` yukle.")
+    st.info("Aciklamalari tam almak ve sayilari ondalikli gormek icin e-Defter `.xml` veya `.zip` yukle.")
