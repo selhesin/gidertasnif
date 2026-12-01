@@ -7,8 +7,8 @@ from openpyxl.chart import BarChart, Reference
 from openpyxl.styles import Alignment, Font, PatternFill
 import streamlit as st
 
-st.set_page_config(page_title="Gider Borc Bakiyeleri & Dashboard", layout="wide")
-st.title("Donem Gider Borc Bakiyeleri ve E-Defter Analizi")
+st.set_page_config(page_title="Gidere Harcanan Tutar & Excel Dashboard", layout="wide")
+st.title("Gidere Harcanan Tutar Analizi ve Excel Dashboard")
 
 SATIS_VE_KAPANIS_HESAPLARI = {
     "600", "601", "602", "640", "642", "644", "645", "646", "647", "649",
@@ -52,15 +52,6 @@ def _alt_kalem_bul(aciklama: str, hesap_adi: str) -> str:
         if any(k in metin_norm for k in anahtarlar):
             return kalem_adi
     return "Diger Giderler"
-
-
-def _kapanis_kaydi_mi(aciklama: str, hesap_kodu: str) -> bool:
-    ana = hesap_kodu.strip().split(".")[0].split("-")[0][:3]
-    if ana in {"690", "691", "692"}:
-        return True
-    metin = (aciklama or "").lower().translate(str.maketrans("çğıöşü", "cgiosu"))
-    anahtarlar = ("kapanis", "yansitma", "donem sonu", "gelir tablosu", "690", "virman kapanis")
-    return any(k in metin for k in anahtarlar)
 
 
 def _xml_satirlarini_al(xml_bytes: bytes, dosya_adi: str) -> list[dict]:
@@ -131,14 +122,14 @@ def _xml_satirlarini_al(xml_bytes: bytes, dosya_adi: str) -> list[dict]:
                         "Hesap Kodu": kod_temiz,
                         "Ana Hesap": ana_hesap,
                         "Hesap Adi": hesap_adi.strip(),
-                        "Borc Bakiyesi": borc,
-                        "Alacak Hareketi": alacak,
+                        "Gidere Harcanan (TL)": borc,
+                        "Alacak Kaydi (TL)": alacak,
                         "Aciklama": aciklama.strip(),
                     })
     return satirlar
 
 
-@st.cache_data(show_spinner="E-Defter gider borc bakiyeleri okunuyor...")
+@st.cache_data(show_spinner="E-Defter gider tutarlari okunuyor...")
 def e_defter_oku(dosya_listesi: tuple[tuple[str, bytes], ...]) -> pd.DataFrame:
     tum_satirlar = []
     for ad, icerik in dosya_listesi:
@@ -164,7 +155,7 @@ def e_defter_oku(dosya_listesi: tuple[tuple[str, bytes], ...]) -> pd.DataFrame:
     return df
 
 
-def gider_borclarini_ayir(df: pd.DataFrame, sadece_7xx: bool = False, kapanislari_haric_tut: bool = True) -> pd.DataFrame:
+def gidere_harcananlari_ayir(df: pd.DataFrame, sadece_7xx: bool = False) -> pd.DataFrame:
     if df.empty:
         return pd.DataFrame()
 
@@ -176,12 +167,8 @@ def gider_borclarini_ayir(df: pd.DataFrame, sadece_7xx: bool = False, kapanislar
             & (~df["Ana Hesap"].isin(SATIS_VE_KAPANIS_HESAPLARI))
         )
 
-    gider_df = df[kosul].copy()
-    if kapanislari_haric_tut:
-        gider_df = gider_df[~gider_df.apply(lambda r: _kapanis_kaydi_mi(r["Aciklama"], r["Hesap Kodu"]), axis=1)]
-
-    # Yalnizca borc calisan / borc bakiyesi veren gider hareketlerini al
-    gider_df = gider_df[gider_df["Borc Bakiyesi"] > 0].copy()
+    # Hesap kapanmis olsa bile gidere harcanan para = gider satirlarindaki borc (debit) tutari
+    gider_df = df[kosul & (df["Gidere Harcanan (TL)"] > 0)].copy()
     if gider_df.empty:
         return pd.DataFrame()
 
@@ -228,18 +215,18 @@ def excel_dashboard_olustur(
     ws_dash.title = "Dashboard"
     ws_dash.views.sheetView[0].showGridLines = True
 
-    ws_dash["A1"] = "DONEM GIDER BORC BAKIYELERI DASHBOARDI"
+    ws_dash["A1"] = "GIDERE HARCANAN TUTAR DASHBOARDI"
     ws_dash["A1"].font = Font(bold=True, size=15, color="1F4E78")
 
-    top_borc = float(satir_df["Borc Bakiyesi"].sum())
+    toplam_harcanan = float(satir_df["Gidere Harcanan (TL)"].sum())
     satir_sayisi = int(len(satir_df))
     hesap_sayisi = int(satir_df["Hesap Kodu"].nunique())
     donem_sayisi = int(satir_df["Donem"].nunique())
 
     kart_fill = PatternFill(start_color="EDF2F8", end_color="EDF2F8", fill_type="solid")
     kpi_kartlar = [
-        ("A3", "B3", "A4", "B4", "Toplam Gider Borc Bakiyesi (TL)", top_borc),
-        ("C3", "D3", "C4", "D4", "Borc Hareket Satiri", satir_sayisi),
+        ("A3", "B3", "A4", "B4", "Gidere Harcanan Toplam (TL)", toplam_harcanan),
+        ("C3", "D3", "C4", "D4", "Gider Hareket Satiri", satir_sayisi),
         ("E3", "F3", "E4", "F4", "Gider Hesap Adedi", hesap_sayisi),
         ("G3", "H3", "G4", "H4", "Donem Adedi", donem_sayisi),
     ]
@@ -252,14 +239,14 @@ def excel_dashboard_olustur(
         ws_dash[v_cell].fill = kart_fill
         ws_dash[v_cell].number_format = "#,##0" if isinstance(deger, int) else "#,##0.00"
 
-    r_start1, r_end1 = _tablo_yaz(ws_dash, 6, "Alt Gider Kalemi Borc Bakiyeleri", alt_kalem_ozet)
-    r_start2, r_end2 = _tablo_yaz(ws_dash, r_end1 + 2, "Hesap Kodu Bazli Borc Bakiyeleri", ana_hesap_ozet)
-    r_start3, r_end3 = _tablo_yaz(ws_dash, r_end2 + 2, "Donem Bazli Borc Bakiyeleri", donem_ozet)
+    r_start1, r_end1 = _tablo_yaz(ws_dash, 6, "Alt Gider Kalemi Toplamlari", alt_kalem_ozet)
+    r_start2, r_end2 = _tablo_yaz(ws_dash, r_end1 + 2, "Hesap Kodu Bazli Gider Toplamlari", ana_hesap_ozet)
+    r_start3, r_end3 = _tablo_yaz(ws_dash, r_end2 + 2, "Donem Bazli Gidere Harcanan Tutar", donem_ozet)
 
     if r_end1 > r_start1:
         chart1 = BarChart()
         chart1.type = "col"
-        chart1.title = "Alt Gider Kalemleri (Borc Bakiyesi)"
+        chart1.title = "Alt Gider Kalemleri (Gidere Harcanan TL)"
         chart1.y_axis.title = "TL"
         chart1.x_axis.title = "Gider Kalemi"
         data_ref = Reference(ws_dash, min_col=2, min_row=r_start1, max_row=r_end1)
@@ -271,7 +258,7 @@ def excel_dashboard_olustur(
         chart1.height = 10
         ws_dash.add_chart(chart1, "J6")
 
-    ws_detay = wb.create_sheet("Gider_Borc_Satirlari")
+    ws_detay = wb.create_sheet("Gider_Satirlari")
     temiz_detay = satir_df.drop(columns=["Donem_DT"], errors="ignore")
     for col_idx, col_name in enumerate(temiz_detay.columns, start=1):
         c = ws_detay.cell(row=1, column=col_idx, value=col_name)
@@ -305,23 +292,15 @@ yuklenen_dosyalar = st.file_uploader(
     accept_multiple_files=True,
 )
 
-col_f1, col_f2 = st.columns(2)
-with col_f1:
-    sadece_7xx = st.checkbox("Yalnizca 700-790 maliyet/gider hesaplarini al", value=False)
-with col_f2:
-    kapanislari_haric_tut = st.checkbox("Kapanis / yansitma kayitlarini otomatik disla", value=True)
+sadece_7xx = st.checkbox("Yalnizca 700-790 maliyet/gider hesaplarini al", value=False)
 
 if yuklenen_dosyalar:
     dosya_tuple = tuple((f.name, f.getvalue()) for f in yuklenen_dosyalar)
     df_tum = e_defter_oku(dosya_tuple)
-    df_gider = gider_borclarini_ayir(
-        df_tum,
-        sadece_7xx=sadece_7xx,
-        kapanislari_haric_tut=kapanislari_haric_tut,
-    )
+    df_gider = gidere_harcananlari_ayir(df_tum, sadece_7xx=sadece_7xx)
 
     if df_gider.empty:
-        st.warning("Yuklenen e-Defter dosyalarinda gider borc hareketi bulunamadi.")
+        st.warning("Yuklenen e-Defter dosyalarinda gider borc satiri bulunamadi.")
     else:
         donemler = sorted(df_gider["Donem"].unique().tolist())
         secili_donemler = st.multiselect(
@@ -338,71 +317,71 @@ if yuklenen_dosyalar:
                 if r_idx in aktif_df.index and "Alt Gider Kalemi" in degisen:
                     aktif_df.loc[r_idx, "Alt Gider Kalemi"] = degisen["Alt Gider Kalemi"]
 
-        top_borc_bakiye = float(aktif_df["Borc Bakiyesi"].sum())
+        toplam_harcanan = float(aktif_df["Gidere Harcanan (TL)"].sum())
         donem_etiketi = ", ".join(secili_donemler) if secili_donemler else "Tum Yuklenen Donemler"
 
-        st.markdown(f"### 1. Donem Gider Borc Bakiyeleri ({donem_etiketi})")
+        st.markdown(f"### 1. Donemde Gidere Harcanan Toplam Tutar ({donem_etiketi})")
         m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Toplam Gider Borc Bakiyesi", f"{top_borc_bakiye:,.2f} TL")
-        m2.metric("Gider Borc Satiri", f"{len(aktif_df):,}")
+        m1.metric("Gidere Harcanan Toplam", f"{toplam_harcanan:,.2f} TL")
+        m2.metric("Gider Islem Adedi", f"{len(aktif_df):,}")
         m3.metric("Gider Hesap Kodu Adedi", f"{aktif_df['Hesap Kodu'].nunique():,}")
-        m4.metric("Incelenen Donem Adedi", f"{aktif_df['Donem'].nunique():,}")
+        m4.metric("Donem Sayisi", f"{aktif_df['Donem'].nunique():,}")
 
         alt_kalem_ozet = (
-            aktif_df.groupby("Alt Gider Kalemi", as_index=False)["Borc Bakiyesi"]
+            aktif_df.groupby("Alt Gider Kalemi", as_index=False)["Gidere Harcanan (TL)"]
             .sum()
-            .sort_values("Borc Bakiyesi", ascending=False)
+            .sort_values("Gidere Harcanan (TL)", ascending=False)
             .reset_index(drop=True)
         )
-        alt_kalem_ozet["Borc Bakiyesi"] = alt_kalem_ozet["Borc Bakiyesi"].round(2)
-        alt_kalem_ozet["Pay (%)"] = alt_kalem_ozet["Borc Bakiyesi"].apply(
-            lambda x: round((x / top_borc_bakiye * 100.0) if top_borc_bakiye > 0 else 0.0, 1)
+        alt_kalem_ozet["Gidere Harcanan (TL)"] = alt_kalem_ozet["Gidere Harcanan (TL)"].round(2)
+        alt_kalem_ozet["Pay (%)"] = alt_kalem_ozet["Gidere Harcanan (TL)"].apply(
+            lambda x: round((x / toplam_harcanan * 100.0) if toplam_harcanan > 0 else 0.0, 1)
         )
 
         ana_hesap_ozet = (
-            aktif_df.groupby(["Hesap Kodu", "Hesap Adi"], dropna=False, as_index=False)["Borc Bakiyesi"]
+            aktif_df.groupby(["Hesap Kodu", "Hesap Adi"], dropna=False, as_index=False)["Gidere Harcanan (TL)"]
             .sum()
-            .sort_values("Borc Bakiyesi", ascending=False)
+            .sort_values("Gidere Harcanan (TL)", ascending=False)
             .reset_index(drop=True)
         )
-        ana_hesap_ozet["Borc Bakiyesi"] = ana_hesap_ozet["Borc Bakiyesi"].round(2)
-        ana_hesap_ozet["Pay (%)"] = ana_hesap_ozet["Borc Bakiyesi"].apply(
-            lambda x: round((x / top_borc_bakiye * 100.0) if top_borc_bakiye > 0 else 0.0, 1)
+        ana_hesap_ozet["Gidere Harcanan (TL)"] = ana_hesap_ozet["Gidere Harcanan (TL)"].round(2)
+        ana_hesap_ozet["Pay (%)"] = ana_hesap_ozet["Gidere Harcanan (TL)"].apply(
+            lambda x: round((x / toplam_harcanan * 100.0) if toplam_harcanan > 0 else 0.0, 1)
         )
 
         donem_ozet = (
-            aktif_df.groupby("Donem", as_index=False)["Borc Bakiyesi"]
+            aktif_df.groupby("Donem", as_index=False)["Gidere Harcanan (TL)"]
             .sum()
             .sort_values("Donem")
             .reset_index(drop=True)
         )
-        donem_ozet["Borc Bakiyesi"] = donem_ozet["Borc Bakiyesi"].round(2)
+        donem_ozet["Gidere Harcanan (TL)"] = donem_ozet["Gidere Harcanan (TL)"].round(2)
 
         c_sol, c_sag = st.columns(2)
         with c_sol:
-            st.markdown("#### Alt Gider Kalemi Borc Bakiyeleri (Kargo, Kira vb.)")
+            st.markdown("#### Alt Gider Kalemine Harcanan Tutarlar (Kargo, Kira vb.)")
             st.dataframe(alt_kalem_ozet, use_container_width=True, hide_index=True)
         with c_sag:
-            st.markdown("#### Hesap Kodu Bazli Gider Borc Bakiyeleri")
+            st.markdown("#### Hesap Kodu Bazinda Gidere Harcanan Tutarlar")
             st.dataframe(ana_hesap_ozet, use_container_width=True, hide_index=True)
 
-        st.markdown("#### Donem Bazli Gider Borc Bakiyeleri")
+        st.markdown("#### Donem Bazinda Gidere Harcanan Tutarlar")
         st.dataframe(donem_ozet, use_container_width=True, hide_index=True)
 
         st.download_button(
-            label="Gider Borc Bakiyeleri Dashboard Excel (.xlsx) Indir",
+            label="Gidere Harcanan Tutar Dashboard Excel (.xlsx) Indir",
             data=excel_dashboard_olustur(alt_kalem_ozet, ana_hesap_ozet, donem_ozet, aktif_df),
-            file_name="gider_borc_bakiyeleri_dashboard.xlsx",
+            file_name="gidere_harcanan_tutar_dashboard.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
 
         st.divider()
 
-        st.markdown("### 2. Gider Borc Satirlari ve Kalem Etiket Duzenleme")
+        st.markdown("### 2. Gider Satirlari ve Kalem Etiket Duzenleme")
         st.data_editor(
             aktif_df[[
                 "Tarih", "Yevmiye No", "Hesap Kodu", "Hesap Adi",
-                "Aciklama", "Alt Gider Kalemi", "Borc Bakiyesi", "Donem", "Dosya"
+                "Aciklama", "Alt Gider Kalemi", "Gidere Harcanan (TL)", "Donem", "Dosya"
             ]],
             use_container_width=True,
             hide_index=True,
@@ -412,9 +391,9 @@ if yuklenen_dosyalar:
                     options=ALT_KALEM_SECENEKLERI,
                     required=True,
                 ),
-                "Borc Bakiyesi": st.column_config.NumberColumn("Borc Bakiyesi (TL)", format="%.2f"),
+                "Gidere Harcanan (TL)": st.column_config.NumberColumn("Gidere Harcanan (TL)", format="%.2f"),
             },
             key="gider_satir_editor",
         )
 else:
-    st.info("Donem icindeki gider borc bakiyelerini gormek icin e-Defter `.xml` veya `.zip` yukle.")
+    st.info("Donem icinde gidere harcanan para degerini gormek icin e-Defter `.xml` veya `.zip` yukle.")
