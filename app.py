@@ -7,27 +7,24 @@ from openpyxl.chart import BarChart, Reference
 from openpyxl.styles import Alignment, Font, PatternFill
 import streamlit as st
 
-st.set_page_config(page_title="Gider Tasnif Bakiyeleri", layout="wide")
-st.title("E-Defter Gider Tasnifi ve Tasnif Bakiyeleri")
+st.set_page_config(page_title="770 Alt Kalem & Gider Tasnif", layout="wide")
+st.title("E-Defter Gider Tasnifi, 770 Alt Kalem Ayrımı ve Excel Dashboard")
 
 SATIS_VE_KAPANIS_HESAPLARI = {
     "600", "601", "602", "640", "642", "644", "645", "646", "647", "649",
     "671", "679", "690", "691", "692",
 }
 
-TASNIF_KURALLARI = [
-    ("Uretim / Hizmet Maliyeti", ("710", "720", "730", "740", "620", "621", "622", "623"), ("uretim", "hizmet", "hammadde", "isci", "malzeme")),
-    ("Pazarlama ve Satis", ("760", "631"), ("pazarlama", "satis", "reklam", "kargo", "nakliye", "fuar")),
-    ("Yonetim ve Genel", ("770", "632"), ("yonetim", "genel", "kira", "ofis", "danisman", "musavir", "elektrik", "telefon", "noter", "sigorta")),
-    ("Finansman Giderleri", ("780", "750", "660", "661"), ("finans", "faiz", "banka", "komisyon", "kredi", "kur farki")),
-]
-
-TASNIF_SECENEKLERI = [
-    "Uretim / Hizmet Maliyeti",
-    "Pazarlama ve Satis",
-    "Yonetim ve Genel",
-    "Finansman Giderleri",
-    "Diger Giderler",
+VARSAYILAN_KALEM_KURALLARI = [
+    ("Kargo & Navlun", ["kargo", "navlun", "nakliye", "sevkiyat", "kurye", "lojistik", "tasıma", "tasima"]),
+    ("Kira Giderleri", ["kira", "isyeri", "ofis kirasi", "depo kirasi", "sube kirasi"]),
+    ("Personel & SGK", ["maas", "ucret", "sgk", "ssk", "ikramiye", "yemek", "yol", "kidem", "ihbar", "bordro"]),
+    ("Enerji & Haberlesme", ["elektrik", "su", "dogalgaz", "dogal gaz", "telefon", "internet", "gsm", "fatura"]),
+    ("Danismanlik & Mali Musavirlik", ["danisman", "musavir", "ymm", "smmm", "avukat", "hukuk", "denetim", "noter", "muhasebe"]),
+    ("Reklam & Pazarlama", ["reklam", "pazarlama", "sponsor", "ilan", "tanitim", "fuar", "sosyal medya", "ajans"]),
+    ("Sigorta Giderleri", ["sigorta", "kasko", "trafik", "dask", "police"]),
+    ("Bakim, Onarim & Yazilim", ["bakim", "onarim", "tamir", "lisans", "yazilim", "bulut", "server", "yedek parca", "servis"]),
+    ("Banka & Finansman", ["banka", "komisyon", "havale", "eft", "pos", "faiz", "kredi", "kur farki"]),
 ]
 
 
@@ -53,27 +50,6 @@ def _tr_norm(text: str) -> str:
     return (text or "").lower().translate(str.maketrans("çğıöşü", "cgiosu"))
 
 
-def _tasnif_bul(hesap_kodu: str, hesap_adi: str, aciklama: str) -> str:
-    ana = (hesap_kodu or "").strip().split(".")[0].split("-")[0][:3]
-    metin = _tr_norm(f"{hesap_adi} {aciklama}")
-
-    for tasnif_adi, kod_on_ekleri, kelimeler in TASNIF_KURALLARI:
-        if any(ana.startswith(k) for k in kod_on_ekleri):
-            return tasnif_adi
-        if any(w in metin for w in kelimeler):
-            return tasnif_adi
-
-    return "Diger Giderler"
-
-
-def _kapanis_mi(hesap_kodu: str, aciklama: str) -> bool:
-    ana = (hesap_kodu or "").strip().split(".")[0].split("-")[0][:3]
-    if ana in {"690", "691", "692"}:
-        return True
-    m = _tr_norm(aciklama)
-    return any(k in m for k in ("kapanis", "yansitma", "donem sonu", "gelir tablosu"))
-
-
 def _satirdan_borc_alacak_cikar(elem: ET.Element) -> tuple[float, float]:
     borc = 0.0
     alacak = 0.0
@@ -94,7 +70,7 @@ def _satirdan_borc_alacak_cikar(elem: ET.Element) -> tuple[float, float]:
             val = _parse_float(txt)
             if val > 0:
                 alacak = max(alacak, val)
-        elif ad in ("amount", "monetaryamount") or "amount" in ad:
+        elif "amount" in ad:
             val = _parse_float(txt)
             if val > 0:
                 tutar_aday = max(tutar_aday, val)
@@ -135,6 +111,8 @@ def _xml_ayristir(xml_bytes: bytes, dosya_adi: str) -> list[dict]:
     for y_idx, y_elem in enumerate(yevmiye_listesi, start=1):
         yev_no = ""
         yev_tarih = ""
+        yev_genel_aciklama = []
+
         for sub in y_elem.iter():
             ad = _yerel_ad(sub.tag)
             txt = (sub.text or "").strip()
@@ -144,8 +122,13 @@ def _xml_ayristir(xml_bytes: bytes, dosya_adi: str) -> list[dict]:
                 yev_no = txt
             elif ("postingdate" in ad or "entrydate" in ad or ad == "date") and not yev_tarih:
                 yev_tarih = txt[:10]
+            elif any(k in ad for k in ("description", "note", "narrative", "memo")):
+                yev_genel_aciklama.append(txt)
+
         if not yev_no:
             yev_no = f"Y-{y_idx}"
+
+        yevmiye_baglam_metni = " ".join(yev_genel_aciklama)
 
         for sub in y_elem.iter():
             ad = _yerel_ad(sub.tag)
@@ -176,6 +159,7 @@ def _xml_ayristir(xml_bytes: bytes, dosya_adi: str) -> list[dict]:
                 if hesap_kodu or borc > 0 or alacak > 0:
                     kod = hesap_kodu.strip()
                     ana = kod.split(".")[0].split("-")[0][:3]
+                    birlesik_metin = f"{aciklama} {hesap_adi} {yevmiye_baglam_metni}".strip()
                     satirlar.append({
                         "Dosya": dosya_adi,
                         "Tarih": satir_tarih,
@@ -186,6 +170,7 @@ def _xml_ayristir(xml_bytes: bytes, dosya_adi: str) -> list[dict]:
                         "Borc": borc,
                         "Alacak": alacak,
                         "Aciklama": aciklama.strip(),
+                        "Yevmiye_Baglam": birlesik_metin,
                     })
 
     return satirlar
@@ -217,54 +202,61 @@ def e_defter_yukle(dosyalar: tuple[tuple[str, bytes], ...]) -> pd.DataFrame:
     return df
 
 
-def gider_tasnifi_hazirla(df: pd.DataFrame, sadece_7xx: bool = False) -> pd.DataFrame:
-    if df.empty:
-        return pd.DataFrame()
-
-    if sadece_7xx:
-        kosul = df["Ana Hesap"].str.startswith("7", na=False)
-    else:
-        kosul = (
-            df["Ana Hesap"].str.startswith(("6", "7"), na=False)
-            & (~df["Ana Hesap"].isin(SATIS_VE_KAPANIS_HESAPLARI))
-        )
-
-    g_df = df[kosul].copy()
-    if g_df.empty:
-        return pd.DataFrame()
-
-    g_df["Tasnif"] = g_df.apply(
-        lambda r: _tasnif_bul(r["Hesap Kodu"], r["Hesap Adi"], r["Aciklama"]), axis=1
-    )
-    g_df["Kapanis_Mi"] = g_df.apply(lambda r: _kapanis_mi(r["Hesap Kodu"], r["Aciklama"]), axis=1)
-    g_df["Kapanis_Haric_Borc"] = g_df.apply(lambda r: 0.0 if r["Kapanis_Mi"] else r["Borc"], axis=1)
-    g_df["Net_Bakiye"] = g_df["Borc"] - g_df["Alacak"]
-    return g_df.reset_index(drop=True)
+def _kapanis_mi(hesap_kodu: str, baglam: str) -> bool:
+    ana = (hesap_kodu or "").strip().split(".")[0].split("-")[0][:3]
+    if ana in {"690", "691", "692"}:
+        return True
+    m = _tr_norm(baglam)
+    return any(k in m for k in ("kapanis", "yansitma", "donem sonu", "gelir tablosu"))
 
 
-def excel_dashboard_uret(tasnif_ozet: pd.DataFrame, hesap_ozet: pd.DataFrame, satir_df: pd.DataFrame) -> bytes:
+def _alt_kalem_sinifla(hesap_kodu: str, baglam: str, kurallar: list[tuple[str, list[str]]]) -> str:
+    norm_metin = _tr_norm(baglam)
+    for kalem_adi, kelimeler in kurallar:
+        for kw in kelimeler:
+            kw_norm = _tr_norm(kw)
+            if kw_norm and kw_norm in norm_metin:
+                return kalem_adi
+
+    ana = (hesap_kodu or "").strip().split(".")[0].split("-")[0][:3]
+    if ana.startswith(("71", "72", "73", "74", "620", "621", "622", "623")):
+        return "Uretim / Hizmet Maliyeti"
+    if ana.startswith(("76", "631")):
+        return "Pazarlama ve Satis"
+    if ana.startswith(("77", "632")):
+        return "Yonetim ve Genel"
+    if ana.startswith(("75", "78", "660", "661")):
+        return "Banka & Finansman"
+    return "Diger Giderler"
+
+
+def excel_dashboard_uret(
+    alt_kalem_ozet: pd.DataFrame,
+    hesap_ozet: pd.DataFrame,
+    satir_df: pd.DataFrame,
+) -> bytes:
     wb = openpyxl.Workbook()
     ws = wb.active
-    ws.title = "Tasnif_Dashboard"
+    ws.title = "Gider_Dashboard"
     ws.views.sheetView[0].showGridLines = True
 
-    ws["A1"] = "GIDER TASNIF BAKIYELERI DASHBOARDI"
+    ws["A1"] = "E-DEFTER GIDER VE 770 ALT KALEM DASHBOARDI"
     ws["A1"].font = Font(bold=True, size=14, color="1F4E78")
 
     hdr_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
     hdr_font = Font(bold=True, color="FFFFFF")
 
-    ws["A3"] = "Tasnif Bazli Gider Bakiyeleri"
+    ws["A3"] = "Alt Gider Kalemi Bakiyeleri (Ondalikli)"
     ws["A3"].font = Font(bold=True, size=11, color="1F4E78")
 
     start_r = 4
-    for c_i, col_name in enumerate(tasnif_ozet.columns, start=1):
+    for c_i, col_name in enumerate(alt_kalem_ozet.columns, start=1):
         cell = ws.cell(row=start_r, column=c_i, value=col_name)
         cell.fill = hdr_fill
         cell.font = hdr_font
         cell.alignment = Alignment(horizontal="left" if c_i == 1 else "right")
 
-    for r_i, row in enumerate(tasnif_ozet.itertuples(index=False), start=start_r + 1):
+    for r_i, row in enumerate(alt_kalem_ozet.itertuples(index=False), start=start_r + 1):
         for c_i, val in enumerate(row, start=1):
             cell = ws.cell(row=r_i, column=c_i, value=val)
             if isinstance(val, (int, float)):
@@ -273,22 +265,23 @@ def excel_dashboard_uret(tasnif_ozet: pd.DataFrame, hesap_ozet: pd.DataFrame, sa
             else:
                 cell.alignment = Alignment(horizontal="left")
 
-    end_r = start_r + len(tasnif_ozet)
+    end_r = start_r + len(alt_kalem_ozet)
     if end_r > start_r:
         chart = BarChart()
         chart.type = "col"
-        chart.title = "Tasnif Bazli Borc Toplami"
+        chart.title = "Alt Gider Kalemleri (Borc)"
         chart.y_axis.title = "TL"
+        chart.y_axis.number_format = "#,##0.00"
         data_ref = Reference(ws, min_col=2, min_row=start_r, max_row=end_r)
         cats_ref = Reference(ws, min_col=1, min_row=start_r + 1, max_row=end_r)
         chart.add_data(data_ref, titles_from_data=True)
         chart.set_categories(cats_ref)
         chart.legend = None
-        chart.width = 17
+        chart.width = 18
         chart.height = 10
         ws.add_chart(chart, "H4")
 
-    ws_h = wb.create_sheet("Hesap_Bakiyeleri")
+    ws_h = wb.create_sheet("Hesap_Bazli_Ozet")
     for c_i, col_name in enumerate(hesap_ozet.columns, start=1):
         cell = ws_h.cell(row=1, column=c_i, value=col_name)
         cell.fill = hdr_fill
@@ -301,7 +294,7 @@ def excel_dashboard_uret(tasnif_ozet: pd.DataFrame, hesap_ozet: pd.DataFrame, sa
                 cell.number_format = "#,##0.00"
 
     ws_d = wb.create_sheet("Gider_Satirlari")
-    temiz_d = satir_df.drop(columns=["Donem_DT"], errors="ignore")
+    temiz_d = satir_df.drop(columns=["Donem_DT", "Yevmiye_Baglam"], errors="ignore")
     for c_i, col_name in enumerate(temiz_d.columns, start=1):
         cell = ws_d.cell(row=1, column=c_i, value=col_name)
         cell.fill = hdr_fill
@@ -317,90 +310,133 @@ def excel_dashboard_uret(tasnif_ozet: pd.DataFrame, hesap_ozet: pd.DataFrame, sa
         for col in sheet.columns:
             col_let = openpyxl.utils.get_column_letter(col[0].column)
             m_len = max((len(str(c.value or "")) for c in col), default=12)
-            sheet.column_dimensions[col_let].width = min(max(m_len + 4, 14), 42)
+            sheet.column_dimensions[col_let].width = min(max(m_len + 4, 14), 45)
 
     buf = BytesIO()
     wb.save(buf)
     return buf.getvalue()
 
 
+if "ozel_kurallar" not in st.session_state:
+    st.session_state.ozel_kurallar = [(k, list(v)) for k, v in VARSAYILAN_KALEM_KURALLARI]
+
+with st.sidebar:
+    st.header("Yeni Kalem / Kelime Ekle")
+    yeni_kalem_adi = st.text_input("Kalem Adi (Ornek: Temizlik & Guvenlik)")
+    yeni_kelimeler = st.text_input("Anahtar Kelimeler (Virgulle ayir: temizlik, guvenlik, ilaclama)")
+    if st.button("Kalem / Kelime Ekle"):
+        if yeni_kalem_adi.strip() and yeni_kelimeler.strip():
+            k_list = [x.strip() for x in yeni_kelimeler.split(",") if x.strip()]
+            st.session_state.ozel_kurallar.append((yeni_kalem_adi.strip(), k_list))
+            st.success("Yeni kalem/kelime kurali eklendi.")
+
 yuklenen = st.file_uploader(
     "E-Defter XML veya ZIP dosyalarini yukleyin",
     type=["xml", "zip"],
     accept_multiple_files=True,
 )
-sadece_7xx = st.checkbox("Yalnizca 700-790 hesaplarini al", value=False)
+
+f1, f2 = st.columns(2)
+with f1:
+    sadece_7xx = st.checkbox("Yalnizca 700-790 hesaplarini al", value=False)
+with f2:
+    kapanislari_haric = st.checkbox("Kapanis / yansitma kayitlarini haric tut", value=True)
 
 if yuklenen:
     dosya_tuple = tuple((f.name, f.getvalue()) for f in yuklenen)
     df_tum = e_defter_yukle(dosya_tuple)
 
     if df_tum.empty:
-        st.error("Yuklenen dosyalardan yevmiye satiri okunamadi. XML yapisini kontrol et.")
+        st.error("Yuklenen dosyalardan yevmiye satiri okunamadi.")
     else:
-        df_gider = gider_tasnifi_hazirla(df_tum, sadece_7xx=sadece_7xx)
-        if df_gider.empty:
-            st.warning("Gider hesap kodu (6xx/7xx) bulunamadi. 700-790 filtresini veya hesap kodlarini kontrol et.")
+        if sadece_7xx:
+            kosul = df_tum["Ana Hesap"].str.startswith("7", na=False)
         else:
-            donemler = sorted(df_gider["Donem"].unique().tolist())
-            sec_donem = st.multiselect("Donem Filtresi", options=donemler, default=[])
-            aktif = df_gider[df_gider["Donem"].isin(sec_donem)].copy() if sec_donem else df_gider.copy()
+            kosul = (
+                df_tum["Ana Hesap"].str.startswith(("6", "7"), na=False)
+                & (~df_tum["Ana Hesap"].isin(SATIS_VE_KAPANIS_HESAPLARI))
+            )
 
-            # Hesap bazinda tasnif secimi
-            hesap_liste = (
-                aktif.groupby(["Hesap Kodu", "Hesap Adi", "Tasnif"], dropna=False, as_index=False)[
-                    ["Borc", "Alacak", "Kapanis_Haric_Borc", "Net_Bakiye"]
+        g_df = df_tum[kosul].copy()
+        if kapanislari_haric:
+            g_df = g_df[~g_df.apply(lambda r: _kapanis_mi(r["Hesap Kodu"], r["Yevmiye_Baglam"]), axis=1)]
+
+        if g_df.empty:
+            st.warning("Secili filtrelere uygun gider kaydi bulunamadi.")
+        else:
+            g_df["Alt Gider Kalemi"] = g_df.apply(
+                lambda r: _alt_kalem_sinifla(r["Hesap Kodu"], r["Yevmiye_Baglam"], st.session_state.ozel_kurallar),
+                axis=1,
+            )
+            g_df["Net_Bakiye"] = g_df["Borc"] - g_df["Alacak"]
+
+            donemler = sorted(g_df["Donem"].unique().tolist())
+            sec_donem = st.multiselect("Donem Filtresi", options=donemler, default=[])
+            aktif = g_df[g_df["Donem"].isin(sec_donem)].copy() if sec_donem else g_df.copy()
+
+            hesap_secimi = st.multiselect(
+                "Hesap Kodu Filtresi (Ornek: 770 secerisen sadece 770'in icindeki kalemleri gorursun)",
+                options=sorted(aktif["Hesap Kodu"].unique().tolist()),
+                default=[],
+            )
+            if hesap_secimi:
+                aktif = aktif[aktif["Hesap Kodu"].isin(hesap_secimi)].copy()
+
+            alt_kalem_ozet = (
+                aktif.groupby("Alt Gider Kalemi", as_index=False)[["Borc", "Alacak", "Net_Bakiye"]]
+                .sum()
+                .sort_values("Borc", ascending=False)
+                .reset_index(drop=True)
+            )
+            top_borc = float(alt_kalem_ozet["Borc"].sum())
+            alt_kalem_ozet["Borc Payi (%)"] = alt_kalem_ozet["Borc"].apply(
+                lambda x: round((x / top_borc * 100.0) if top_borc > 0 else 0.0, 2)
+            )
+
+            hesap_ozet = (
+                aktif.groupby(["Hesap Kodu", "Hesap Adi", "Alt Gider Kalemi"], dropna=False, as_index=False)[
+                    ["Borc", "Alacak", "Net_Bakiye"]
                 ]
                 .sum()
                 .sort_values("Borc", ascending=False)
                 .reset_index(drop=True)
             )
 
-            st.markdown("### 1. Hesap Bazli Tasnif Secimi")
-            hesap_duzen = st.data_editor(
-                hesap_liste,
+            st.markdown("### 1. Alt Gider Kalemi Bakiyeleri (Kargo, Navlun, Kira, Personel vb.)")
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Toplam Gider Borcu", f"{top_borc:,.2f} TL")
+            m2.metric("Toplam Gider Alacagi", f"{aktif['Alacak'].sum():,.2f} TL")
+            m3.metric("Net Gider Bakiyesi", f"{aktif['Net_Bakiye'].sum():,.2f} TL")
+
+            st.dataframe(
+                alt_kalem_ozet,
                 use_container_width=True,
                 hide_index=True,
                 column_config={
-                    "Tasnif": st.column_config.SelectboxColumn("Tasnif", options=TASNIF_SECENEKLERI, required=True),
-                    "Borc": st.column_config.NumberColumn("Borc Toplami", format="%.2f"),
-                    "Alacak": st.column_config.NumberColumn("Alacak Toplami", format="%.2f"),
-                    "Kapanis_Haric_Borc": st.column_config.NumberColumn("Kapanis Haric Borc", format="%.2f"),
-                    "Net_Bakiye": st.column_config.NumberColumn("Net Bakiye (Borc-Alacak)", format="%.2f"),
+                    "Borc": st.column_config.NumberColumn("Borc (TL)", format="%.2f"),
+                    "Alacak": st.column_config.NumberColumn("Alacak (TL)", format="%.2f"),
+                    "Net_Bakiye": st.column_config.NumberColumn("Net Bakiye (TL)", format="%.2f"),
+                    "Borc Payi (%)": st.column_config.NumberColumn("Pay (%)", format="%.2f"),
                 },
-                key="hesap_tasnif_tablosu",
             )
 
-            tasnif_map = dict(zip(hesap_duzen["Hesap Kodu"], hesap_duzen["Tasnif"]))
-            aktif["Tasnif"] = aktif["Hesap Kodu"].map(tasnif_map).fillna(aktif["Tasnif"])
-
-            tasnif_ozet = (
-                aktif.groupby("Tasnif", as_index=False)[["Borc", "Alacak", "Kapanis_Haric_Borc", "Net_Bakiye"]]
-                .sum()
-                .sort_values("Borc", ascending=False)
-                .reset_index(drop=True)
+            st.markdown("### 2. Hesap ve Alt Kalem Kirilimi")
+            st.dataframe(
+                hesap_ozet,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Borc": st.column_config.NumberColumn("Borc (TL)", format="%.2f"),
+                    "Alacak": st.column_config.NumberColumn("Alacak (TL)", format="%.2f"),
+                    "Net_Bakiye": st.column_config.NumberColumn("Net Bakiye (TL)", format="%.2f"),
+                },
             )
-            for col in ["Borc", "Alacak", "Kapanis_Haric_Borc", "Net_Bakiye"]:
-                tasnif_ozet[col] = tasnif_ozet[col].round(2)
-
-            top_borc = float(tasnif_ozet["Borc"].sum())
-            tasnif_ozet["Borc Payi (%)"] = tasnif_ozet["Borc"].apply(
-                lambda x: round((x / top_borc * 100.0) if top_borc > 0 else 0.0, 1)
-            )
-
-            st.markdown("### 2. Tasnif Bakiyeleri")
-            k1, k2, k3 = st.columns(3)
-            k1.metric("Toplam Gider Borcu", f"{top_borc:,.2f} TL")
-            k2.metric("Kapanis Haric Gider Borcu", f"{tasnif_ozet['Kapanis_Haric_Borc'].sum():,.2f} TL")
-            k3.metric("Net Gider Bakiyesi", f"{tasnif_ozet['Net_Bakiye'].sum():,.2f} TL")
-
-            st.dataframe(tasnif_ozet, use_container_width=True, hide_index=True)
 
             st.download_button(
-                label="Tasnif Bakiyeleri Excel (.xlsx) Indir",
-                data=excel_dashboard_uret(tasnif_ozet, hesap_duzen, aktif),
-                file_name="gider_tasnif_bakiyeleri.xlsx",
+                label="Ondalikli Gider Dashboard Excel (.xlsx) Indir",
+                data=excel_dashboard_uret(alt_kalem_ozet, hesap_ozet, aktif),
+                file_name="gider_alt_kalem_dashboard.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
 else:
-    st.info("Gider hesaplarini tasnifleyip tasnif bakiyelerini gormek icin e-Defter `.xml` veya `.zip` yukle.")
+    st.info("770 icindeki kargo, navlun, kira vb. kalemleri ayirmak ve ondalikli dashboard almak icin e-Defter `.xml` veya `.zip` yukle.")
